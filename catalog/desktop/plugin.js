@@ -60,7 +60,7 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 const PLUGIN_ID = 'hermes-terminal'
 const PLUGIN_NAME = 'TUI'
 const ROUTE = '/hermes-terminal'
-const VERSION = '0.0.4'
+const VERSION = '0.0.6'
 const CHANNEL = 'hermes-terminal'
 const XTERM_ESM = 'https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/+esm'
 const XTERM_ESM_ALT = 'https://esm.sh/@xterm/xterm@5.5.0'
@@ -70,12 +70,11 @@ const RECONNECT_MS = 1200
 const MINT_TIMEOUT_MS = 15000
 const CONNECT_TIMEOUT_MS = 15000
 const TRACE_LIMIT = 300
-// The sidebar stamps our row with data-tour="sidebar-nav-<namespaced id>".
-const NAV_ROW_SELECTOR = '[data-tour="sidebar-nav-' + 'hermes-terminal:nav"]'
 const RAIL_MIN = 180
 const RAIL_DEFAULT = 240
 const RAIL_MAX = 520
 const TERM_MIN = 360
+const NARROW_PAGE = 960
 
 const host = sdk.host
 const useValue = sdk.useValue
@@ -98,12 +97,37 @@ const text = {
   bg: 'var(--ui-bg-editor)'
 }
 
+// Strings that name Hermes nouns. Classic says Sessions and Gateway; the
+// redesigned shell says Chats and Machine, so those few keys get a
+// redesign layer (ctx.i18n.register). Everything else is plain English.
+const EN = {
+  sessions: 'Sessions',
+  hideSessions: 'Hide sessions',
+  noSessions: 'No sessions yet.',
+  gatewayDown: 'Gateway is not connected.',
+  untitled: 'Untitled'
+}
+const EN_REDESIGN = {
+  sessions: 'Chats',
+  hideSessions: 'Hide chats',
+  noSessions: 'No chats yet.',
+  gatewayDown: 'Machine is not connected.'
+}
+
+function useT() {
+  const translate = typeof sdk.usePluginI18n === 'function' ? sdk.usePluginI18n(PLUGIN_ID) : null
+  return key => (translate ? translate(key) : EN[key] || key)
+}
+
 const attachByKey = new Map()
+// Connection keys whose terminal the Desktop cannot open (HTTP remotes): the
+// dashboard /api/pty socket is their only door.
+const socketOnly = new Set()
 const $noConnection = sdk.atom ? sdk.atom(null) : { get: () => null, subscribe: () => () => {} }
 const $railWidth = sdk.atom ? sdk.atom(RAIL_DEFAULT) : null
 const $railHidden = sdk.atom ? sdk.atom(false) : null
 const $traceLines = sdk.atom ? sdk.atom([]) : null
-const $debugLog = sdk.atom ? sdk.atom(true) : null
+const $debugLog = sdk.atom ? sdk.atom(false) : null
 let storage = null
 let xtermCssInjected = false
 let TerminalCtor = null
@@ -225,24 +249,17 @@ function setRailHidden(hidden) {
 }
 
 /**
- * Why the TUI is a workspace TAB and not a route page.
+ * Two ways in, both through the SDK:
  *
- * Plugin pages normally register a route and a sidebar row; the row navigates
- * to the route and the Desktop's workspace route table renders the page. On a
- * remote gateway cold start that route table stops picking up contributions
- * partway through plugin loading: plugins loaded before the cut (Ledgerline,
- * Office) get their route, plugins after it (RSS, this one) do not, while the
- * sidebar rows from the very same registration batch all show up. The plugin
- * cannot repair that from outside (re-registering the route changes nothing;
- * the fiber probe showed the table frozen), so it stays out of the route
- * table altogether.
+ *  - The nav button opens the TUI as a page (ROUTES_AREA). In the redesigned
+ *    shell a page paints over the kept chat; in classic it fills the
+ *    workspace pane.
+ *  - The palette command and the keybind open it as a closeable main-area tab
+ *    beside the chat (`host.openWorkspace`), or the page on a Desktop without
+ *    that door.
  *
- * Instead the sidebar row is kept for its chrome, its click is caught in the
- * capture phase before the Desktop navigates, and the terminal opens through
- * `host.openWorkspace`: a closeable main-area tab beside the chat, registered
- * in the pane tree, which updates live. The palette command and keybind take
- * the same door. On a Desktop without `openWorkspace` the plugin falls back to
- * the classic route page.
+ * Each surface runs its own terminal. Nothing reads or intercepts the app's
+ * own sidebar markup.
  */
 const WORKSPACE_ID = PLUGIN_ID
 
@@ -279,28 +296,6 @@ function go(route) {
   trace('navigate', route)
   if (typeof host.navigate === 'function') host.navigate(route)
 }
-
-/** Catch clicks on our sidebar row before the Desktop's own handler runs, so
- *  it never navigates to the route. Returns a disposer. */
-function interceptSidebarRow() {
-  if (typeof document === 'undefined' || !canOpenWorkspace()) return () => {}
-  const onClick = event => {
-    const target = event.target
-    if (!target || typeof target.closest !== 'function') return
-    // The data-tour handle sits on the label span inside the row button, so a
-    // click on the icon or the padding lands outside it. Match the button.
-    const button = target.closest('button, [role="button"], a')
-    const inRow = target.closest(NAV_ROW_SELECTOR) || (button && button.querySelector(NAV_ROW_SELECTOR))
-    if (!inRow) return
-    trace('sidebar row click intercepted')
-    event.preventDefault()
-    event.stopPropagation()
-    openTui('sidebar click')
-  }
-  document.addEventListener('click', onClick, true)
-  return () => document.removeEventListener('click', onClick, true)
-}
-
 
 function cssVar(name, fallback) {
   try {
@@ -402,9 +397,69 @@ function newPtyLaunch(connectionId, profile) {
   }
 }
 
+/**
+ * The native doors this plugin needs and the plugin SDK does not offer yet
+ * (catalog rule 8 asks for the narrowest form plus the missing hook):
+ *
+ *  - terminal: the Desktop's own PTY (start/write/resize/onData/onExit/
+ *    attach/dispose), routed by the Desktop to this computer or to the SSH
+ *    machine a connection runs on. Missing SDK hook: a `ctx.terminal` with
+ *    those verbs.
+ *  - getGatewayWsUrl / getGatewayWsUrlFor: a one-use gateway socket URL, used
+ *    only for the dashboard /api/pty fallback on remote gateways whose shell
+ *    the Desktop cannot reach. Missing SDK hook: a way to open the dashboard
+ *    PTY socket of the connected gateway.
+ *
+ * Nothing else on the bridge is read.
+ */
+function nativeDoors() {
+  const bridge = typeof window === 'undefined' ? null : window.hermesDesktop
+  if (!bridge) return {}
+  const term = bridge.terminal
+  const fn = name => (typeof bridge[name] === 'function' ? bridge[name].bind(bridge) : null)
+  return {
+    terminal: term && typeof term.start === 'function' && typeof term.write === 'function' && typeof term.onData === 'function' ? term : null,
+    getGatewayWsUrl: fn('getGatewayWsUrl'),
+    getGatewayWsUrlFor: fn('getGatewayWsUrlFor')
+  }
+}
+
+function isLocalConnection(connectionId) {
+  return !connectionId || connectionId === 'local'
+}
+
+function isWindowsDesktop() {
+  try {
+    return /windows/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || '')
+  } catch {
+    return false
+  }
+}
+
+const SAFE_ARG = /^[A-Za-z0-9_.:@-]+$/
+
+/** The command line typed into the PTY shell: `hermes [--profile P] --tui
+ *  [--resume ID]`. POSIX shells exec it so quitting the TUI ends the tab's
+ *  shell too. Profile and session ids are refused unless they are plain
+ *  tokens, so nothing typed here can be read as shell syntax. */
+function tuiCommandLine(opts) {
+  const args = ['hermes']
+  const profile = opts.profile && opts.profile !== 'default' ? String(opts.profile) : ''
+  if (profile) {
+    if (!SAFE_ARG.test(profile)) throw new Error('This profile name cannot be passed to hermes safely.')
+    args.push('--profile', profile)
+  }
+  args.push('--tui')
+  if (opts.resume) {
+    if (!SAFE_ARG.test(String(opts.resume))) throw new Error('This session id cannot be passed to hermes safely.')
+    args.push('--resume', String(opts.resume))
+  }
+  return (opts.windows ? '' : 'exec ') + args.join(' ') + '\r'
+}
+
 async function mintPtyUrl(opts) {
-  const desktop = typeof window === 'undefined' ? null : window.hermesDesktop
-  if (!desktop || typeof desktop.getGatewayWsUrl !== 'function') {
+  const desktop = nativeDoors()
+  if (typeof desktop.getGatewayWsUrl !== 'function') {
     throw new Error('This Desktop build cannot mint gateway WebSocket URLs. Update Hermes Desktop.')
   }
   const profile = opts.profile && opts.profile !== 'default' ? opts.profile : null
@@ -468,13 +523,13 @@ function sessionIdOf(row) {
 }
 
 function sessionTitleOf(row) {
-  const title = String(row && (row.title || row.preview) || '').trim()
-  return title || sessionIdOf(row).slice(0, 8) || 'untitled'
+  return String(row && (row.title || row.preview) || '').trim()
 }
 
 function ago(ts) {
   if (!ts) return ''
-  const ms = typeof ts === 'number' ? ts : Date.parse(ts)
+  // Gateways send epoch seconds; older rows may carry ms or ISO text.
+  const ms = typeof ts === 'number' ? (ts < 1e12 ? ts * 1000 : ts) : Date.parse(ts)
   if (!Number.isFinite(ms)) return ''
   const delta = Math.max(0, Date.now() - ms)
   const min = Math.round(delta / 60000)
@@ -579,6 +634,7 @@ function headerButton(label, onClick, extra) {
 }
 
 function PluginPageContent() {
+  const t = useT()
   const gateway = useValue(host.state.gateway)
   const profile = useValue(host.state.profile) || 'default'
   const connectionId = useValue((host.state && host.state.connectionId) || $noConnection)
@@ -604,11 +660,17 @@ function PluginPageContent() {
   const [dragWidth, setDragWidth] = useState(null)
   const dragRef = useRef(null)
   const storedWidth = useValue($railWidth || $noConnection)
-  const railHidden = useValue($railHidden || $noConnection)
+  const railHiddenPref = useValue($railHidden || $noConnection)
+  // On a narrow window the session list would squeeze the terminal, so it
+  // starts folded there; the header button still opens it for this page.
+  const [narrowRailOpen, setNarrowRailOpen] = useState(false)
   const traceLines = useValue($traceLines || $noConnection) || []
   const debugLog = useValue($debugLog || $noConnection)
   const [logOpen, setLogOpen] = useState(false)
   const viewport = useValue((host.state && host.state.viewport) || $noConnection)
+  const narrowPage = ((viewport && viewport.width) || 1200) < NARROW_PAGE
+  const railHidden = narrowPage ? !narrowRailOpen : railHiddenPref
+  const toggleRail = () => (narrowPage ? setNarrowRailOpen(!narrowRailOpen) : setRailHidden(!railHiddenPref))
   const railMax = Math.max(RAIL_MIN, Math.min(RAIL_MAX, ((viewport && viewport.width) || 1200) - TERM_MIN))
   const railWidth = Math.max(
     RAIL_MIN,
@@ -679,6 +741,7 @@ function PluginPageContent() {
     const gen = ++genRef.current
     trace('effect start', { gen, gateway, connectionId, profile, resumeId, termEpoch, el: elBox(el) })
     let ws = null
+    let pty = null
     let term = null
     let ro = null
     let reconnectTimer = 0
@@ -720,6 +783,13 @@ function PluginPageContent() {
     }
 
     function sendResize() {
+      if (term && pty && !pty.exited) {
+        const size = fitTerm(term, el)
+        if (size.cols > 0 && size.rows > 0 && typeof pty.terminal.resize === 'function') {
+          pty.terminal.resize(pty.id, { cols: size.cols, rows: size.rows }).catch(() => {})
+        }
+        return
+      }
       if (!term || !ws || ws.readyState !== WebSocket.OPEN) return
       const size = fitTerm(term, el)
       if (size.cols > 0 && size.rows > 0) {
@@ -731,8 +801,23 @@ function PluginPageContent() {
       }
     }
 
+    function teardownPty() {
+      if (!pty) return
+      const { id, terminal, unsubs } = pty
+      pty = null
+      unsubs.forEach(off => {
+        try {
+          if (typeof off === 'function') off()
+        } catch {
+          /* already gone */
+        }
+      })
+      if (typeof terminal.dispose === 'function') terminal.dispose(id).catch(() => {})
+    }
+
     function teardownSocket() {
       clearConnectTimer()
+      teardownPty()
       if (ws) {
         try {
           ws.onopen = null
@@ -758,6 +843,91 @@ function PluginPageContent() {
       }, RECONNECT_MS)
     }
 
+    // Runs `hermes --tui` in the Desktop's own PTY: a shell on this computer,
+    // or on the SSH machine of an SSH connection. Answers 'open', 'failed', or
+    // 'unavailable' when the connection has no shell the Desktop can reach.
+    async function openPty(terminal) {
+      const fresh = freshRef.current
+      freshRef.current = false
+      const resume = fresh ? '' : resumeRef.current || ''
+      const local = isLocalConnection(connectionId)
+      let line
+      try {
+        line = tuiCommandLine({ profile, resume, windows: local && isWindowsDesktop() })
+      } catch (err) {
+        setStatus('error')
+        setError(err.message || String(err))
+        return 'failed'
+      }
+      const size = fitTerm(term, el)
+      const payload = { cols: size.cols || 80, rows: size.rows || 24 }
+      if (!resume && launchRef.current.cwd) payload.cwd = launchRef.current.cwd
+      if (!local) {
+        payload.connectionId = connectionId
+        if (profile && profile !== 'default') payload.profile = profile
+      }
+      trace('pty start', { gen, connectionId, profile, fresh, resume, cwd: payload.cwd || '' })
+      let session
+      try {
+        session = await withTimeout(terminal.start(payload), MINT_TIMEOUT_MS, 'Starting the terminal')
+      } catch (err) {
+        trace('pty start failed', err)
+        if (cancelled()) return 'failed'
+        setStatus('error')
+        setError(err.message || String(err))
+        return 'failed'
+      }
+      if (cancelled()) {
+        if (session && session.id && typeof terminal.dispose === 'function') terminal.dispose(session.id).catch(() => {})
+        return 'failed'
+      }
+      if (!session || !session.id) {
+        trace('pty unavailable', { gen, reason: session && session.unavailable })
+        if (!local) return 'unavailable'
+        setStatus('error')
+        setError('This Desktop could not start a terminal.')
+        return 'failed'
+      }
+      const id = session.id
+      const current = { id, terminal, unsubs: [], exited: false }
+      pty = current
+      current.unsubs.push(
+        terminal.onData(id, chunk => {
+          if (!term || cancelled() || pty !== current) return
+          const size = typeof chunk === 'string' ? chunk.length : (chunk && chunk.byteLength) || 0
+          stats.frames += 1
+          stats.bytes += size
+          if (stats.frames === 1) trace('first frame', { gen, kind: 'pty', bytes: size })
+          term.write(typeof chunk === 'string' ? chunk : new Uint8Array(chunk))
+        })
+      )
+      if (typeof terminal.onExit === 'function') {
+        current.unsubs.push(
+          terminal.onExit(id, info => {
+            if (cancelled() || pty !== current) return
+            current.exited = true
+            const code = info && typeof info.code === 'number' ? info.code : null
+            trace('pty exit', { gen, code, signal: info && info.signal })
+            setStatus('exited')
+            setError(
+              code === 127
+                ? 'hermes was not found on this machine. Install the Hermes CLI, then press New.'
+                : 'The TUI exited' + (code ? ' (code ' + code + ')' : '') + '. Press New for a fresh one.'
+            )
+          })
+        )
+      }
+      if (typeof terminal.attach === 'function') await terminal.attach(id)
+      if (cancelled() || pty !== current) return 'failed'
+      setStatus('open')
+      setError('')
+      await terminal.write(id, line)
+      sendResize()
+      requestAnimationFrame(sendResize)
+      scheduleSnapshots()
+      return 'open'
+    }
+
     async function openSocket() {
       if (disposed || gen !== genRef.current) return
       if (gateway !== 'open') {
@@ -772,6 +942,17 @@ function PluginPageContent() {
       const key = connectionKey(connectionId, profile)
       if (launchRef.current.key !== key) {
         launchRef.current = newPtyLaunch(connectionId, profile)
+      }
+      const doors = nativeDoors()
+      if (doors.terminal && !socketOnly.has(key)) {
+        const freshBefore = freshRef.current
+        const opened = await openPty(doors.terminal)
+        if (opened !== 'unavailable') return
+        // A remote with no shell the Desktop can reach (an HTTP connection):
+        // fall back to its dashboard PTY socket, and remember that.
+        socketOnly.add(key)
+        freshRef.current = freshBefore
+        if (cancelled()) return
       }
       let url
       try {
@@ -927,6 +1108,11 @@ function PluginPageContent() {
         term.open(el)
         term.focus()
         const sendKeys = data => {
+          if (pty && !pty.exited) {
+            stats.keysSent += 1
+            pty.terminal.write(pty.id, data).catch(() => {})
+            return
+          }
           if (ws && ws.readyState === WebSocket.OPEN) {
             stats.keysSent += 1
             ws.send(data)
@@ -995,7 +1181,9 @@ function PluginPageContent() {
 
   const waiting = gateway !== 'open'
   const statusLabel =
-    status === 'open'
+    status === 'exited'
+      ? 'exited'
+      : status === 'open'
       ? 'connected'
       : status === 'connecting'
         ? 'connecting'
@@ -1004,7 +1192,7 @@ function PluginPageContent() {
           : status === 'waiting' || waiting
             ? 'waiting for gateway'
             : 'offline'
-  const statusTone = status === 'open' ? 'ok' : status === 'error' ? 'bad' : 'warn'
+  const statusTone = status === 'open' ? 'ok' : status === 'error' ? 'bad' : status === 'exited' ? 'muted' : 'warn'
 
   return jsxs('div', {
     className: 'flex h-full min-h-0 flex-col',
@@ -1026,7 +1214,7 @@ function PluginPageContent() {
           }),
           Badge
             ? jsx(Badge, {
-                variant: statusTone === 'ok' ? 'default' : statusTone === 'bad' ? 'destructive' : 'warn',
+                variant: statusTone === 'ok' ? 'success' : statusTone === 'bad' ? 'destructive' : statusTone === 'muted' ? 'muted' : 'warn',
                 children: statusLabel
               })
             : jsx('span', {
@@ -1040,14 +1228,14 @@ function PluginPageContent() {
             trace('user: reconnect')
             setTermEpoch(n => n + 1)
           }),
-          headerButton(railHidden ? 'Sessions' : 'Hide sessions', () => setRailHidden(!railHidden)),
+          headerButton(railHidden ? t('sessions') : t('hideSessions'), toggleRail),
           headerButton(logOpen ? 'Hide log' : 'Log', () => setLogOpen(!logOpen))
         ]
       }),
       error
         ? jsx('div', {
             className: 'px-3 py-2 text-xs',
-            style: { color: text.red, borderBottom: '1px solid ' + text.border },
+            style: { color: status === 'exited' ? text.secondary : text.red, borderBottom: '1px solid ' + text.border },
             children: error
           })
         : null,
@@ -1172,7 +1360,7 @@ function PluginPageContent() {
                     className: 'flex items-center gap-2 px-3 py-2 text-xs',
                     style: { color: text.tertiary, borderBottom: '1px solid ' + text.border },
                     children: [
-                      jsx('span', { className: 'flex-1', children: 'Sessions' }),
+                      jsx('span', { className: 'flex-1', children: t('sessions') }),
                       jsx('button', {
                         type: 'button',
                         onClick: () => setListEpoch(n => n + 1),
@@ -1216,7 +1404,8 @@ function PluginPageContent() {
                           children: [
                             jsx('span', {
                               className: 'truncate text-xs',
-                              children: sessionTitleOf(row)
+                              style: sessionTitleOf(row) ? undefined : { color: text.tertiary },
+                              children: sessionTitleOf(row) || t('untitled') + ' · ' + id.replace(/^local-/, '').slice(0, 6)
                             }),
                             jsxs('span', {
                               className: 'truncate text-[0.65rem]',
@@ -1244,7 +1433,7 @@ function PluginPageContent() {
                   : jsx('div', {
                       className: 'px-3 py-3 text-xs',
                       style: { color: text.tertiary },
-                      children: waiting ? 'Gateway is not connected.' : 'No sessions yet.'
+                      children: waiting ? t('gatewayDown') : t('noSessions')
                     })
               })
             ]
@@ -1275,9 +1464,12 @@ export default {
   defaultEnabled: true,
   register(ctx) {
     storage = ctx.storage || null
+    if (ctx.i18n && typeof ctx.i18n.register === 'function') {
+      ctx.i18n.register({ en: EN }, { redesign: { en: EN_REDESIGN } })
+    }
     setRailWidth(stored('railWidth', RAIL_DEFAULT))
     setRailHidden(!!stored('railHidden', false))
-    if ($debugLog) $debugLog.set(stored('debugLog', true) !== false)
+    if ($debugLog) $debugLog.set(stored('debugLog', false) === true)
     trace('register v' + VERSION, {
       gateway: host.state && host.state.gateway ? host.state.gateway.get() : undefined,
       connectionId: host.state && host.state.connectionId ? host.state.connectionId.get() : undefined,
@@ -1291,10 +1483,7 @@ export default {
         data: { path: ROUTE, label: PLUGIN_NAME, codicon: 'terminal' }
       }
     ]
-    // Route page only where openWorkspace is missing (see WORKSPACE_ID note).
-    if (!canOpenWorkspace()) {
-      contributions.push({ id: 'page', area: ROUTES_AREA, data: { path: ROUTE }, render: () => jsx(Page, {}) })
-    }
+    contributions.push({ id: 'page', area: ROUTES_AREA, data: { path: ROUTE }, render: () => jsx(Page, {}) })
     if (PALETTE_AREA) {
       contributions.push({
         id: 'open',
@@ -1331,11 +1520,9 @@ export default {
       })
     }
     ctx.registerMany(contributions)
-    const disposeIntercept = interceptSidebarRow()
     trace('registered', { workspaceTab: canOpenWorkspace() })
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(() => {
-        disposeIntercept()
         if (closeWorkspaceTab) {
           const close = closeWorkspaceTab
           closeWorkspaceTab = null

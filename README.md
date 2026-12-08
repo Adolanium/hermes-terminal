@@ -8,16 +8,16 @@
 
   **The TUI of the gateway this window is already on.**
 
-  Hermes Terminal opens the real `hermes --tui` of the gateway this Desktop window is connected to.
-  Local Hermes, or a remote dashboard you already signed into. Same PTY the web dashboard Chat tab uses.
+  Hermes Terminal opens the real `hermes --tui` for the machine this Desktop window is connected to.
+  This computer, an SSH machine, or a remote dashboard you already signed into.
 
-  <sub>POWERED BY <a href="https://github.com/NousResearch/hermes-agent">HERMES AGENT</a> &nbsp;·&nbsp; COMMUNITY PLUGIN &nbsp;·&nbsp; VERSION 0.0.3</sub>
+  <sub>POWERED BY <a href="https://github.com/NousResearch/hermes-agent">HERMES AGENT</a> &nbsp;·&nbsp; COMMUNITY PLUGIN &nbsp;·&nbsp; VERSION 0.0.6</sub>
 
   <br /><br />
 
   [Explore the product](#tui-in-a-workspace-tab) &nbsp;·&nbsp; [Install it](#make-it-yours) &nbsp;·&nbsp; [Understand the connection](#how-the-connection-works)
 
-  <img width="1459" height="889" alt="demo" src="https://github.com/user-attachments/assets/3790f760-7836-41ce-a0a0-a2b9ee4d4124" />
+  <img width="1440" height="858" alt="Hermes Terminal running the TUI in the redesigned Hermes Desktop" src="assets/desktop-redesign.png" />
 
 
 </div>
@@ -35,10 +35,10 @@ Desktop's right-pane terminal is a local shell. This is not that.
 
 | | |
 | --- | --- |
-| **Open**<br />Sidebar item **TUI**, palette **TUI: Open**, or Ctrl/Cmd+Alt+T. All three open the TUI as a tab in the main area, next to the chat. | **Stay**<br />Open it again and the tab comes to the front. Close the tab to end it. |
-| **New**<br />Starts a fresh TUI on the connected gateway. | **Resume**<br />The session rail is `session.list` on that same gateway. Click a row to resume it, the way the dashboard Chat rail does. |
+| **Open**<br />The **TUI** button in the sidebar opens it as a page. Palette **TUI: Open** or Ctrl/Cmd+Alt+T opens it as a tab in the main area, next to the chat. | **Stay**<br />Open the tab again and it comes to the front. Close the tab, or quit the TUI, to end it. |
+| **New**<br />Starts a fresh TUI for the connected machine. | **Resume**<br />The chat rail is `session.list` on that same gateway. Click a row to resume it with `hermes --tui --resume`. |
 
-It is a tab and not a route page on purpose. On a remote gateway cold start the Desktop's route table can miss plugin pages registered late in boot. The pane tree does not have that problem.
+In the redesigned Desktop the page paints over the chat like any other plugin page, and the rail says Chats; the classic shell keeps its Sessions wording. On a narrow window the rail starts folded.
 
 ## Same gateway. Same sessions.
 
@@ -56,13 +56,13 @@ Hermes Terminal keeps the TUI on the gateway you are already using, then stays o
 
 - Hide the session rail from the header when you want the TUI full width.
 - Drag the divider to resize. Double-click it to reset.
-- Reconnect remints the WebSocket ticket and dials again.
+- Reconnect starts the TUI again for the same chat.
 
-If the window is on a remote gateway, that TUI is the remote one.
+If the window is on an SSH machine or a remote gateway, that TUI is the remote one.
 
 ## Stock Hermes. One file.
 
-Hermes Terminal is a single desktop plugin with its own **TUI** item in Hermes. It works with stock Hermes Desktop. There is no fork, upstream patch, separate backend, build step, or package manager.
+Hermes Terminal is a single desktop plugin with its own **TUI** item in Hermes. It works with stock Hermes Desktop. There is no fork, upstream patch, separate backend, or package manager.
 
 ## Make it yours
 
@@ -107,32 +107,52 @@ Copy-Item "C:\Developer\Hermes\hermes-terminal\plugin.js" "$env:LOCALAPPDATA\her
 
 Then **Ctrl+K** → **Reload desktop plugins**. A load error also raises a toast.
 
-## The TUI, not a local shell
-
-When you open TUI, the plugin mints a WebSocket ticket for the current connection, rewrites it from `/api/ws` to `/api/pty`, and paints `hermes --tui` with xterm.js. Nothing runs in this machine's shell. See [Limits](#limits) for what that rules out.
-
 ## How the connection works
 
+The plugin picks the door the connected machine actually has:
+
 ```text
-Your Hermes Desktop  →  gateway ticket (/api/ws rewritten to /api/pty)  →  hermes --tui on that gateway
+This computer   →  Desktop terminal  →  exec hermes [--profile P] --tui [--resume ID]
+SSH machine     →  Desktop terminal (ssh)  →  the same command on that machine
+HTTP remote     →  gateway ticket (/api/ws rewritten to /api/pty)  →  hermes --tui on that dashboard
 ```
 
-A remote dashboard must already work for Desktop chat. Loopback bind (`127.0.0.3`) rejects other machines. Auth has to be configured for a public bind. See the web dashboard remote-backend notes.
+On this computer and on SSH machines the TUI runs in the Desktop's own terminal, the
+same PTY its terminal pane uses, so it needs the `hermes` command on that machine's
+`PATH`. The plugin types exactly that one command line into a fresh shell, with the
+profile and chat id only when they are plain names, and the shell ends when the TUI
+quits. A current Hermes Desktop no longer lets a plugin open the local dashboard's
+`/api/pty` socket, so the local route does not use it.
+
+An HTTP remote has no shell the Desktop can reach. There the plugin still dials that
+dashboard's `/api/pty`, which needs the dashboard to accept the connection's
+credentials and to be able to spawn the TUI (`ptyprocess` on POSIX, `pywinpty` on
+native Windows). If spawn fails, `/api/pty` sends an ANSI banner and closes.
 
 ## Compatibility
 
-Hermes Terminal uses the desktop plugin SDK. It needs a current Hermes Desktop with `getGatewayWsUrl`, and `getGatewayWsUrlFor` when the window is on a registry remote.
+Hermes Terminal uses the desktop plugin SDK for its page, nav button, palette
+command, keybind, workspace tab, strings and storage. The two native doors it still
+needs have no SDK hook yet, and the catalog validator lists them for review:
 
-The connected dashboard has to be able to spawn the TUI. That is the same extra as dashboard Chat: `ptyprocess` on POSIX, `pywinpty` on native Windows. If spawn fails, `/api/pty` sends an ANSI banner and closes.
+- `window.hermesDesktop.terminal` (start, write, resize, onData, onExit, attach,
+  dispose) for the PTY. The hook it wants is a `ctx.terminal` with those verbs.
+- `window.hermesDesktop.getGatewayWsUrl` / `getGatewayWsUrlFor`, only for the HTTP
+  remote fallback. The hook it wants is a way to open the connected dashboard's
+  PTY socket.
 
-First load fetches xterm.js from jsdelivr, with esm.sh as backup. The Desktop SDK does not export a terminal emulator, and a disk plugin cannot import one. Airgapped machines will see that error until we vendor xterm.
+Nothing else on the bridge is read.
+
+The standalone `plugin.js` fetches xterm.js from jsdelivr on first open, with esm.sh
+as backup. The catalog package bundles a reviewed xterm 5.5.0 instead and makes no
+network request for it.
 
 ## Limits
 
-- This is the TUI, not the old CLI. `/api/pty` always spawns `hermes --tui`. There is no stock remote CLI PTY.
-- It does not type `hermes --tui` into this machine's shell. That would miss the point of a remote gateway.
-- `openSessionInTerminal` (the OS terminal) is local-only and is not used here.
-- xterm comes from a CDN on first open. Offline is a known miss. Vendoring a minified xterm into `plugin.js` is the fix for that.
+- This is the TUI, not the old CLI.
+- The local and SSH routes need `hermes` on that machine's `PATH`. When it is
+  missing the shell says so and the page asks you to install the Hermes CLI.
+- Debug tracing to `desktop.log` is off by default; turn it on from the **Log** panel.
 
 ## License
 
@@ -253,4 +273,4 @@ the dependency lockfile. CI verifies them with
 `npx playwright install chromium` and `npm run test:browser`. The test uses the
 packaged terminal with external requests blocked and checks rendering, keyboard
 input, resizing, and disposal. Catalog packaging
-releases use `catalog-v0.0.4` and are not marked as the latest standalone release.
+releases use `catalog-v0.0.6` and are not marked as the latest standalone release.

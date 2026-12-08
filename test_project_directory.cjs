@@ -9,7 +9,7 @@ function atom(value) {
   return { get: () => value, set: next => { value = next } }
 }
 
-function load(file, cwd = '/projects/alpha') {
+function load(file, cwd = '/projects/alpha', { terminal } = {}) {
   const sockets = [], routes = [], slots = [], effects = new Map(), pending = [], timers = new Map()
   let cursor = 0, timerId = 0
   const state = { cwd: atom(cwd), gateway: atom('open'), profile: atom('default'), connectionId: atom('local') }
@@ -36,7 +36,10 @@ function load(file, cwd = '/projects/alpha') {
     ResizeObserver: class { observe() {} disconnect() {} },
     setTimeout: (fn, ms) => { timers.set(++timerId, { fn, ms }); return timerId },
     clearTimeout: id => timers.delete(id),
+    navigator: { platform: 'MacIntel', userAgent: 'test' },
+    requestAnimationFrame: fn => fn(),
     window: { hermesDesktop: {
+      ...(terminal ? { terminal } : {}),
       getGatewayWsUrl: async profile => { routes.push({ profile }); return 'ws://local/api/ws?ticket=local-ticket' },
       getGatewayWsUrlFor: async route => { routes.push(route); return 'wss://remote/prefix/api/ws?ticket=remote-ticket' }
     } },
@@ -79,7 +82,7 @@ function load(file, cwd = '/projects/alpha') {
       const node = nodes(render()).find(node => typeof node.props?.ref === 'function')
       node.props.ref({ clientWidth: 800, clientHeight: 600, isConnected: true })
       render(); await settle(); render()
-      assert.equal(sockets.length, 1)
+      if (!terminal) assert.equal(sockets.length, 1)
     },
     async click(label) {
       const node = nodes(render()).find(node => node.props?.onClick &&
@@ -153,6 +156,77 @@ for (const file of ['plugin.js', 'catalog/desktop/plugin.js']) {
       app.state.cwd.set('/srv/projects/other')
       await app.click('Reconnect')
       assert.equal(app.sockets.at(-1).url.searchParams.get('cwd'), '/srv/projects/remote')
+    } finally { app.close() }
+  })
+}
+
+function fakeTerminal({ unavailableFor = [] } = {}) {
+  const calls = { starts: [], writes: [], disposed: [], resized: [] }
+  let n = 0
+  const listeners = new Map()
+  return {
+    calls,
+    exit(id, code) { listeners.get(id + ':exit')?.({ code, signal: null }) },
+    start: async payload => {
+      calls.starts.push(payload)
+      if (unavailableFor.includes(payload.connectionId)) return { id: '', unavailable: 'no-shell' }
+      return { id: 'pty-' + ++n }
+    },
+    write: async (id, data) => { calls.writes.push([id, data]); return true },
+    resize: async (id, size) => { calls.resized.push([id, size]); return true },
+    attach: async () => true,
+    dispose: async id => { calls.disposed.push(id); return true },
+    onData: (id, fn) => { listeners.set(id + ':data', fn); return () => listeners.delete(id + ':data') },
+    onExit: (id, fn) => { listeners.set(id + ':exit', fn); return () => listeners.delete(id + ':exit') }
+  }
+}
+
+for (const file of ['plugin.js', 'catalog/desktop/plugin.js']) {
+  test(`${file}: the local TUI runs in the Desktop terminal, not the dashboard socket`, async () => {
+    const terminal = fakeTerminal()
+    const app = load(file, '/projects/alpha', { terminal })
+    try {
+      await app.mount()
+      assert.equal(app.sockets.length, 0, 'no /api/pty socket on a local connection')
+      assert.equal(terminal.calls.starts.length, 1)
+      assert.equal(terminal.calls.starts[0].cwd, '/projects/alpha')
+      assert.equal('connectionId' in terminal.calls.starts[0], false)
+      assert.deepEqual(terminal.calls.writes.at(-1), ['pty-1', 'exec hermes --tui\r'])
+      await app.click('Saved session')
+      assert.deepEqual(terminal.calls.disposed, ['pty-1'])
+      assert.equal('cwd' in terminal.calls.starts.at(-1), false, 'a resumed chat keeps its own directory')
+      assert.deepEqual(terminal.calls.writes.at(-1), ['pty-2', 'exec hermes --tui --resume saved\r'])
+      app.state.profile.set('work')
+      await app.update()
+      assert.deepEqual(terminal.calls.writes.at(-1)[1], 'exec hermes --profile work --tui --resume saved\r')
+    } finally { app.close() }
+  })
+
+  test(`${file}: an SSH connection runs the TUI there; an HTTP remote falls back to /api/pty`, async () => {
+    const terminal = fakeTerminal({ unavailableFor: ['http-box'] })
+    const app = load(file, '/projects/alpha', { terminal })
+    try {
+      await app.mount()
+      app.state.connectionId.set('ssh-box')
+      await app.update()
+      assert.equal(terminal.calls.starts.at(-1).connectionId, 'ssh-box')
+      assert.equal(app.sockets.length, 0)
+      app.state.connectionId.set('http-box')
+      await app.update()
+      assert.equal(terminal.calls.starts.at(-1).connectionId, 'http-box')
+      assert.equal(app.sockets.length, 1, 'no shell there, so the dashboard PTY socket is dialed')
+      assert.equal(app.sockets[0].url.pathname, '/prefix/api/pty')
+    } finally { app.close() }
+  })
+
+  test(`${file}: names that are not plain tokens never reach the shell`, async () => {
+    const terminal = fakeTerminal()
+    const app = load(file, '/projects/alpha', { terminal })
+    try {
+      app.state.profile.set('work; rm -rf ~')
+      await app.mount()
+      assert.equal(terminal.calls.starts.length, 0)
+      assert.equal(terminal.calls.writes.length, 0)
     } finally { app.close() }
   })
 }
