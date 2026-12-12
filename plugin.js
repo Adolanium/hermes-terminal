@@ -84,9 +84,6 @@ function useT() {
 }
 
 const attachByKey = new Map()
-// Connection keys whose terminal the Desktop cannot open (HTTP remotes): the
-// dashboard /api/pty socket is their only door.
-const socketOnly = new Set()
 const $noConnection = sdk.atom ? sdk.atom(null) : { get: () => null, subscribe: () => () => {} }
 const $railWidth = sdk.atom ? sdk.atom(RAIL_DEFAULT) : null
 const $railHidden = sdk.atom ? sdk.atom(false) : null
@@ -377,25 +374,8 @@ async function loadTerminal() {
   }
 }
 
-function unwrapWsUrl(raw) {
-  if (!raw) return null
-  if (typeof raw === 'string') return raw
-  if (raw.ok === false) {
-    const err = new Error(raw.error || 'Could not mint a gateway WebSocket URL')
-    if (raw.needsOauthLogin) err.needsOauthLogin = true
-    throw err
-  }
-  if (typeof raw.wsUrl === 'string' && raw.wsUrl) return raw.wsUrl
-  return null
-}
-
 function toPtyUrl(wsUrl, params) {
   const parsed = new URL(wsUrl)
-  parsed.pathname = parsed.pathname.replace(/\/api\/ws\/?$/, '/api/pty')
-  if (!/\/api\/pty\/?$/.test(parsed.pathname)) {
-    const prefix = parsed.pathname.replace(/\/+$/, '')
-    parsed.pathname = prefix + '/api/pty'
-  }
   Object.keys(params).forEach(key => {
     const value = params[key]
     if (value === undefined || value === null || value === '') parsed.searchParams.delete(key)
@@ -422,85 +402,13 @@ function newPtyLaunch(connectionId, profile) {
   }
 }
 
-/**
- * The native doors this plugin needs and the plugin SDK does not offer yet
- * (catalog rule 8 asks for the narrowest form plus the missing hook):
- *
- *  - terminal: the Desktop's own PTY (start/write/resize/onData/onExit/
- *    attach/dispose), routed by the Desktop to this computer or to the SSH
- *    machine a connection runs on. Missing SDK hook: a `ctx.terminal` with
- *    those verbs.
- *  - getGatewayWsUrl / getGatewayWsUrlFor: a one-use gateway socket URL, used
- *    only for the dashboard /api/pty fallback on remote gateways whose shell
- *    the Desktop cannot reach. Missing SDK hook: a way to open the dashboard
- *    PTY socket of the connected gateway.
- *
- * Nothing else on the bridge is read.
- */
-function nativeDoors() {
-  const bridge = typeof window === 'undefined' ? null : window.hermesDesktop
-  if (!bridge) return {}
-  const term = bridge.terminal
-  const fn = name => (typeof bridge[name] === 'function' ? bridge[name].bind(bridge) : null)
-  return {
-    terminal: term && typeof term.start === 'function' && typeof term.write === 'function' && typeof term.onData === 'function' ? term : null,
-    getGatewayWsUrl: fn('getGatewayWsUrl'),
-    getGatewayWsUrlFor: fn('getGatewayWsUrlFor')
-  }
-}
-
-function isLocalConnection(connectionId) {
-  return !connectionId || connectionId === 'local'
-}
-
-function isWindowsDesktop() {
-  try {
-    return /windows/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || '')
-  } catch {
-    return false
-  }
-}
-
-const SAFE_ARG = /^[A-Za-z0-9_.:@-]+$/
-
-/** The command line typed into the PTY shell: `hermes [--profile P] --tui
- *  [--resume ID]`. POSIX shells exec it so quitting the TUI ends the tab's
- *  shell too. Profile and session ids are refused unless they are plain
- *  tokens, so nothing typed here can be read as shell syntax. */
-function tuiCommandLine(opts) {
-  const args = ['hermes']
-  const profile = opts.profile && opts.profile !== 'default' ? String(opts.profile) : ''
-  if (profile) {
-    if (!SAFE_ARG.test(profile)) throw new Error('This profile name cannot be passed to hermes safely.')
-    args.push('--profile', profile)
-  }
-  args.push('--tui')
-  if (opts.resume) {
-    if (!SAFE_ARG.test(String(opts.resume))) throw new Error('This session id cannot be passed to hermes safely.')
-    args.push('--resume', String(opts.resume))
-  }
-  return (opts.windows ? '' : 'exec ') + args.join(' ') + '\r'
-}
-
 async function mintPtyUrl(opts) {
-  const desktop = nativeDoors()
-  if (typeof desktop.getGatewayWsUrl !== 'function') {
-    throw new Error('This Desktop build cannot mint gateway WebSocket URLs. Update Hermes Desktop.')
+  if (typeof sdk.resolveSiblingWsUrl !== 'function') {
+    throw new Error('Update Hermes Desktop to use the dashboard PTY socket.')
   }
   const profile = opts.profile && opts.profile !== 'default' ? opts.profile : null
-  const connectionId = opts.connectionId
-  let raw
-  if (
-    connectionId &&
-    connectionId !== 'local' &&
-    typeof desktop.getGatewayWsUrlFor === 'function'
-  ) {
-    raw = await desktop.getGatewayWsUrlFor({ connectionId, profile })
-  } else {
-    raw = await desktop.getGatewayWsUrl(profile)
-  }
-  const wsUrl = unwrapWsUrl(raw)
-  if (!wsUrl) throw new Error('Gateway WebSocket URL was empty')
+  const connectionId = opts.connectionId === 'local' ? null : opts.connectionId
+  const wsUrl = await sdk.resolveSiblingWsUrl({ connectionId, profile }, '/api/pty')
   const params = {
     attach: opts.attach,
     channel: CHANNEL
@@ -766,7 +674,6 @@ function PluginPageContent() {
     const gen = ++genRef.current
     trace('effect start', { gen, gateway, connectionId, profile, resumeId, termEpoch, el: elBox(el) })
     let ws = null
-    let pty = null
     let term = null
     let ro = null
     let reconnectTimer = 0
@@ -808,13 +715,6 @@ function PluginPageContent() {
     }
 
     function sendResize() {
-      if (term && pty && !pty.exited) {
-        const size = fitTerm(term, el)
-        if (size.cols > 0 && size.rows > 0 && typeof pty.terminal.resize === 'function') {
-          pty.terminal.resize(pty.id, { cols: size.cols, rows: size.rows }).catch(() => {})
-        }
-        return
-      }
       if (!term || !ws || ws.readyState !== WebSocket.OPEN) return
       const size = fitTerm(term, el)
       if (size.cols > 0 && size.rows > 0) {
@@ -826,23 +726,8 @@ function PluginPageContent() {
       }
     }
 
-    function teardownPty() {
-      if (!pty) return
-      const { id, terminal, unsubs } = pty
-      pty = null
-      unsubs.forEach(off => {
-        try {
-          if (typeof off === 'function') off()
-        } catch {
-          /* already gone */
-        }
-      })
-      if (typeof terminal.dispose === 'function') terminal.dispose(id).catch(() => {})
-    }
-
     function teardownSocket() {
       clearConnectTimer()
-      teardownPty()
       if (ws) {
         try {
           ws.onopen = null
@@ -868,91 +753,6 @@ function PluginPageContent() {
       }, RECONNECT_MS)
     }
 
-    // Runs `hermes --tui` in the Desktop's own PTY: a shell on this computer,
-    // or on the SSH machine of an SSH connection. Answers 'open', 'failed', or
-    // 'unavailable' when the connection has no shell the Desktop can reach.
-    async function openPty(terminal) {
-      const fresh = freshRef.current
-      freshRef.current = false
-      const resume = fresh ? '' : resumeRef.current || ''
-      const local = isLocalConnection(connectionId)
-      let line
-      try {
-        line = tuiCommandLine({ profile, resume, windows: local && isWindowsDesktop() })
-      } catch (err) {
-        setStatus('error')
-        setError(err.message || String(err))
-        return 'failed'
-      }
-      const size = fitTerm(term, el)
-      const payload = { cols: size.cols || 80, rows: size.rows || 24 }
-      if (!resume && launchRef.current.cwd) payload.cwd = launchRef.current.cwd
-      if (!local) {
-        payload.connectionId = connectionId
-        if (profile && profile !== 'default') payload.profile = profile
-      }
-      trace('pty start', { gen, connectionId, profile, fresh, resume, cwd: payload.cwd || '' })
-      let session
-      try {
-        session = await withTimeout(terminal.start(payload), MINT_TIMEOUT_MS, 'Starting the terminal')
-      } catch (err) {
-        trace('pty start failed', err)
-        if (cancelled()) return 'failed'
-        setStatus('error')
-        setError(err.message || String(err))
-        return 'failed'
-      }
-      if (cancelled()) {
-        if (session && session.id && typeof terminal.dispose === 'function') terminal.dispose(session.id).catch(() => {})
-        return 'failed'
-      }
-      if (!session || !session.id) {
-        trace('pty unavailable', { gen, reason: session && session.unavailable })
-        if (!local) return 'unavailable'
-        setStatus('error')
-        setError('This Desktop could not start a terminal.')
-        return 'failed'
-      }
-      const id = session.id
-      const current = { id, terminal, unsubs: [], exited: false }
-      pty = current
-      current.unsubs.push(
-        terminal.onData(id, chunk => {
-          if (!term || cancelled() || pty !== current) return
-          const size = typeof chunk === 'string' ? chunk.length : (chunk && chunk.byteLength) || 0
-          stats.frames += 1
-          stats.bytes += size
-          if (stats.frames === 1) trace('first frame', { gen, kind: 'pty', bytes: size })
-          term.write(typeof chunk === 'string' ? chunk : new Uint8Array(chunk))
-        })
-      )
-      if (typeof terminal.onExit === 'function') {
-        current.unsubs.push(
-          terminal.onExit(id, info => {
-            if (cancelled() || pty !== current) return
-            current.exited = true
-            const code = info && typeof info.code === 'number' ? info.code : null
-            trace('pty exit', { gen, code, signal: info && info.signal })
-            setStatus('exited')
-            setError(
-              code === 127
-                ? 'hermes was not found on this machine. Install the Hermes CLI, then press New.'
-                : 'The TUI exited' + (code ? ' (code ' + code + ')' : '') + '. Press New for a fresh one.'
-            )
-          })
-        )
-      }
-      if (typeof terminal.attach === 'function') await terminal.attach(id)
-      if (cancelled() || pty !== current) return 'failed'
-      setStatus('open')
-      setError('')
-      await terminal.write(id, line)
-      sendResize()
-      requestAnimationFrame(sendResize)
-      scheduleSnapshots()
-      return 'open'
-    }
-
     async function openSocket() {
       if (disposed || gen !== genRef.current) return
       if (gateway !== 'open') {
@@ -967,17 +767,6 @@ function PluginPageContent() {
       const key = connectionKey(connectionId, profile)
       if (launchRef.current.key !== key) {
         launchRef.current = newPtyLaunch(connectionId, profile)
-      }
-      const doors = nativeDoors()
-      if (doors.terminal && !socketOnly.has(key)) {
-        const freshBefore = freshRef.current
-        const opened = await openPty(doors.terminal)
-        if (opened !== 'unavailable') return
-        // A remote with no shell the Desktop can reach (an HTTP connection):
-        // fall back to its dashboard PTY socket, and remember that.
-        socketOnly.add(key)
-        freshRef.current = freshBefore
-        if (cancelled()) return
       }
       let url
       try {
@@ -1133,11 +922,6 @@ function PluginPageContent() {
         term.open(el)
         term.focus()
         const sendKeys = data => {
-          if (pty && !pty.exited) {
-            stats.keysSent += 1
-            pty.terminal.write(pty.id, data).catch(() => {})
-            return
-          }
           if (ws && ws.readyState === WebSocket.OPEN) {
             stats.keysSent += 1
             ws.send(data)
@@ -1206,9 +990,7 @@ function PluginPageContent() {
 
   const waiting = gateway !== 'open'
   const statusLabel =
-    status === 'exited'
-      ? 'exited'
-      : status === 'open'
+    status === 'open'
       ? 'connected'
       : status === 'connecting'
         ? 'connecting'
@@ -1217,7 +999,7 @@ function PluginPageContent() {
           : status === 'waiting' || waiting
             ? 'waiting for gateway'
             : 'offline'
-  const statusTone = status === 'open' ? 'ok' : status === 'error' ? 'bad' : status === 'exited' ? 'muted' : 'warn'
+  const statusTone = status === 'open' ? 'ok' : status === 'error' ? 'bad' : 'warn'
 
   return jsxs('div', {
     className: 'flex h-full min-h-0 flex-col',
@@ -1239,7 +1021,7 @@ function PluginPageContent() {
           }),
           Badge
             ? jsx(Badge, {
-                variant: statusTone === 'ok' ? 'success' : statusTone === 'bad' ? 'destructive' : statusTone === 'muted' ? 'muted' : 'warn',
+                variant: statusTone === 'ok' ? 'default' : statusTone === 'bad' ? 'destructive' : 'warn',
                 children: statusLabel
               })
             : jsx('span', {
@@ -1260,7 +1042,7 @@ function PluginPageContent() {
       error
         ? jsx('div', {
             className: 'px-3 py-2 text-xs',
-            style: { color: status === 'exited' ? text.secondary : text.red, borderBottom: '1px solid ' + text.border },
+            style: { color: text.red, borderBottom: '1px solid ' + text.border },
             children: error
           })
         : null,

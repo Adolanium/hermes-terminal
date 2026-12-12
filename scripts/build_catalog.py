@@ -36,7 +36,7 @@ def bundle_terminal(source):
     # Replace the standalone network loader with the reviewed static dependency.
     # Changed source layout must fail the build rather than retain a CDN fallback.
     start_marker = "function ctorFromModule"
-    end_marker = "function unwrapWsUrl"
+    end_marker = "function toPtyUrl"
     if source.count(start_marker) != 1 or source.count(end_marker) != 1:
         raise ValueError("Unknown xterm loader layout")
     start = source.index(start_marker)
@@ -66,6 +66,7 @@ def build(check=False):
     manifest = {
         "name": name, "version": config["version"],
         "description": config["description"], "author": "Adolanium",
+        "requires_hermes": ">=0.21.6",
         "manifest_version": 1, "kind": "standalone",
         "provides_tools": [], "provides_hooks": [],
         "provides_middleware": [], "requires_env": [],

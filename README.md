@@ -9,7 +9,7 @@
   **The TUI of the gateway this window is already on.**
 
   Hermes Terminal opens the real `hermes --tui` for the machine this Desktop window is connected to.
-  This computer, an SSH machine, or a remote dashboard you already signed into.
+  The connected dashboard must accept plugin connections to `/api/pty`.
 
   <sub>POWERED BY <a href="https://github.com/NousResearch/hermes-agent">HERMES AGENT</a> &nbsp;·&nbsp; COMMUNITY PLUGIN &nbsp;·&nbsp; VERSION 0.0.6</sub>
 
@@ -62,7 +62,7 @@ If the window is on an SSH machine or a remote gateway, that TUI is the remote o
 
 ## Stock Hermes. One file.
 
-Hermes Terminal is a single desktop plugin with its own **TUI** item in Hermes. It works with stock Hermes Desktop. There is no fork, upstream patch, separate backend, or package manager.
+Hermes Terminal is a single desktop plugin with its own **TUI** item in Hermes. It requires Hermes 0.21.6 or later and a compatible dashboard. There is no fork, upstream patch, separate backend, or package manager.
 
 ## Make it yours
 
@@ -109,39 +109,19 @@ Then **Ctrl+K** → **Reload desktop plugins**. A load error also raises a toast
 
 ## How the connection works
 
-The plugin picks the door the connected machine actually has:
-
-```text
-This computer   →  Desktop terminal  →  exec hermes [--profile P] --tui [--resume ID]
-SSH machine     →  Desktop terminal (ssh)  →  the same command on that machine
-HTTP remote     →  gateway ticket (/api/ws rewritten to /api/pty)  →  hermes --tui on that dashboard
-```
-
-On this computer and on SSH machines the TUI runs in the Desktop's own terminal, the
-same PTY its terminal pane uses, so it needs the `hermes` command on that machine's
-`PATH`. The plugin types exactly that one command line into a fresh shell, with the
-profile and chat id only when they are plain names, and the shell ends when the TUI
-quits. A current Hermes Desktop no longer lets a plugin open the local dashboard's
-`/api/pty` socket, so the local route does not use it.
-
-An HTTP remote has no shell the Desktop can reach. There the plugin still dials that
-dashboard's `/api/pty`, which needs the dashboard to accept the connection's
-credentials and to be able to spawn the TUI (`ptyprocess` on POSIX, `pywinpty` on
-native Windows). If spawn fails, `/api/pty` sends an ANSI banner and closes.
+For local, SSH and HTTP connections, the plugin asks the Desktop SDK for
+`resolveSiblingWsUrl({ connectionId, profile }, '/api/pty')`. The dashboard
+starts `hermes --tui` and handles input, output and resizing over that socket.
+The plugin never starts a Desktop shell.
 
 ## Compatibility
 
-Hermes Terminal uses the desktop plugin SDK for its page, nav button, palette
-command, keybind, workspace tab, strings and storage. The two native doors it still
-needs have no SDK hook yet, and the catalog validator lists them for review:
+Hermes 0.21.6 introduced the SDK resolver. The dashboard also needs PTY support
+(`ptyprocess` on POSIX or `pywinpty` on native Windows).
 
-- `window.hermesDesktop.terminal` (start, write, resize, onData, onExit, attach,
-  dispose) for the PTY. The hook it wants is a `ctx.terminal` with those verbs.
-- `window.hermesDesktop.getGatewayWsUrl` / `getGatewayWsUrlFor`, only for the HTTP
-  remote fallback. The hook it wants is a way to open the connected dashboard's
-  PTY socket.
-
-Nothing else on the bridge is read.
+**Known limitation** — Some local Desktop builds issue a ticket valid only for
+`/api/ws`. On those builds the TUI can disconnect with WebSocket code 1006
+even when chat works. Reconnecting cannot change the ticket's scope.
 
 The standalone `plugin.js` fetches xterm.js from jsdelivr on first open, with esm.sh
 as backup. The catalog package bundles a reviewed xterm 5.5.0 instead and makes no
@@ -150,8 +130,6 @@ network request for it.
 ## Limits
 
 - This is the TUI, not the old CLI.
-- The local and SSH routes need `hermes` on that machine's `PATH`. When it is
-  missing the shell says so and the page asks you to install the Hermes CLI.
 - Debug tracing to `desktop.log` is off by default; turn it on from the **Log** panel.
 
 ## License
