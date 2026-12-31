@@ -1,8 +1,8 @@
 name: "hermes-terminal"
-version: "0.0.6"
+version: "0.0.7"
 description: "Run the Hermes terminal interface in a Hermes Desktop workspace tab."
 author: "Adolanium"
-requires_hermes: ">=0.21.6"
+requires_hermes: ">=1.1.0"
 manifest_version: 1
 kind: "standalone"
 provides_tools: []
